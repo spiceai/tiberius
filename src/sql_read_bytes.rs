@@ -338,6 +338,9 @@ pub(crate) mod test_utils {
     use crate::SqlReadBytes;
     use bytes::BytesMut;
     use futures_util::io::AsyncRead;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+    use std::future::Future;
     use std::io;
     use std::pin::Pin;
     use std::task::Poll;
@@ -394,5 +397,51 @@ pub(crate) mod test_utils {
         fn context_mut(&mut self) -> &mut Context {
             todo!()
         }
+    }
+
+    thread_local! {
+        static LARGEST_ALLOCATION: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Records the largest single allocation or reallocation made on each thread.
+    struct LargestAllocationProbe;
+
+    impl LargestAllocationProbe {
+        fn record(size: usize) {
+            let _ = LARGEST_ALLOCATION.try_with(|largest| largest.set(largest.get().max(size)));
+        }
+    }
+
+    unsafe impl GlobalAlloc for LargestAllocationProbe {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            Self::record(layout.size());
+            System.alloc(layout)
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            Self::record(layout.size());
+            System.alloc_zeroed(layout)
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            Self::record(new_size);
+            System.realloc(ptr, layout, new_size)
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+    }
+
+    #[global_allocator]
+    static PROBE: LargestAllocationProbe = LargestAllocationProbe;
+
+    /// Awaits `fut` and returns its output with the size in bytes of the largest single
+    /// allocation it made. `fut` must run on the calling thread (`#[tokio::test]`'s
+    /// default current-thread runtime).
+    pub(crate) async fn largest_allocation<F: Future>(fut: F) -> (F::Output, usize) {
+        LARGEST_ALLOCATION.with(|largest| largest.set(0));
+        let output = fut.await;
+        (output, LARGEST_ALLOCATION.with(Cell::get))
     }
 }
