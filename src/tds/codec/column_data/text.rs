@@ -1,4 +1,4 @@
-use super::MAX_DECLARED_PREALLOCATION;
+use super::{reserve_toward_declared, MAX_DECLARED_PREALLOCATION};
 use crate::{error::Error, sql_read_bytes::SqlReadBytes, tds::Collation, ColumnData};
 
 pub(crate) async fn decode<R>(
@@ -29,7 +29,9 @@ where
             let mut buf = Vec::with_capacity(text_len.min(MAX_DECLARED_PREALLOCATION));
 
             for _ in 0..text_len {
-                buf.push(src.read_u8().await?);
+                let byte = src.read_u8().await?;
+                reserve_toward_declared(&mut buf, text_len);
+                buf.push(byte);
             }
 
             encoder
@@ -45,7 +47,9 @@ where
             );
 
             for _ in 0..text_len {
-                buf.push(src.read_u16_le().await?);
+                let unit = src.read_u16_le().await?;
+                reserve_toward_declared(&mut buf, text_len);
+                buf.push(unit);
             }
 
             String::from_utf16(&buf[..])?
@@ -80,16 +84,20 @@ mod tests {
         encode: fn(&str) -> Vec<u8>,
         over_limit: u32,
     ) {
-        let long: String = (0..MAX_DECLARED_PREALLOCATION + 17)
+        let long: String = (0..2 * MAX_DECLARED_PREALLOCATION + 17)
             .map(|i| char::from(b'a' + (i % 26) as u8))
             .collect();
 
         for value in ["abc".to_string(), long] {
             let bytes = encode(&value);
             let mut src = text(bytes.len() as u32, &bytes).into_sql_read_bytes();
-            let decoded = decode(&mut src, collation)
-                .await
-                .expect("decode must succeed");
+            let (decoded, largest) = largest_allocation(decode(&mut src, collation)).await;
+            let decoded = decoded.expect("decode must succeed");
+            assert!(
+                largest <= bytes.len().max(64),
+                "a {} byte value reserved {largest} bytes",
+                bytes.len()
+            );
             assert_eq!(decoded, ColumnData::String(Some(value.into())));
             src.read_u8()
                 .await

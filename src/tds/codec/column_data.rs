@@ -40,6 +40,19 @@ const MAX_NVARCHAR_SIZE: usize = 1 << 30;
 /// its data arrives. Longer values still decode in full: the buffer grows as data is read.
 const MAX_DECLARED_PREALLOCATION: usize = 1 << 20;
 
+/// Makes room for the next element of a value declared to be `declared` elements long. The
+/// buffer grows toward the declared length but to at most twice the elements already read (at
+/// least 8), so a value ends at exactly its length and one declared longer than it is keeps at
+/// most twice its size.
+fn reserve_toward_declared<T>(buf: &mut Vec<T>, declared: usize) {
+    if buf.len() == buf.capacity() {
+        let remaining = declared.saturating_sub(buf.len());
+        if remaining > 0 {
+            buf.reserve_exact(remaining.min(buf.len().max(8)));
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 /// A container of a value that can be represented as a TDS value.
 pub enum ColumnData<'a> {
@@ -1235,6 +1248,16 @@ mod tests {
             .await
             .expect("decode must succeed");
 
+        match &decoded {
+            ColumnData::Binary(Some(Cow::Owned(bytes))) => {
+                assert_eq!(
+                    bytes.capacity(),
+                    bytes.len(),
+                    "decoded value kept spare capacity"
+                )
+            }
+            other => panic!("expected an owned binary value, got {other:?}"),
+        }
         assert_eq!(decoded, ColumnData::Binary(Some(value.into())));
         reader
             .read_u8()

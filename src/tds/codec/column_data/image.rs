@@ -1,4 +1,4 @@
-use super::MAX_DECLARED_PREALLOCATION;
+use super::{reserve_toward_declared, MAX_DECLARED_PREALLOCATION};
 use crate::{sql_read_bytes::SqlReadBytes, ColumnData};
 
 pub(crate) async fn decode<R>(src: &mut R) -> crate::Result<ColumnData<'static>>
@@ -22,7 +22,9 @@ where
     let mut buf = Vec::with_capacity(len.min(MAX_DECLARED_PREALLOCATION));
 
     for _ in 0..len {
-        buf.push(src.read_u8().await?);
+        let byte = src.read_u8().await?;
+        reserve_toward_declared(&mut buf, len);
+        buf.push(byte);
     }
 
     Ok(ColumnData::Binary(Some(buf.into())))
@@ -34,6 +36,7 @@ mod tests {
     use crate::sql_read_bytes::test_utils::{largest_allocation, IntoSqlReadBytes};
     use crate::{error::IoErrorKind, ColumnData, Error, SqlReadBytes};
     use bytes::{BufMut, BytesMut};
+    use std::borrow::Cow;
 
     /// An IMAGE value on the wire: text pointer, timestamp, declared length, then `data`.
     fn image(declared_len: u32, data: &[u8]) -> BytesMut {
@@ -49,13 +52,23 @@ mod tests {
 
     #[tokio::test]
     async fn declared_length_reserves_at_most_the_preallocation_limit() {
-        let long: Vec<u8> = (0..MAX_DECLARED_PREALLOCATION + 17)
+        let long: Vec<u8> = (0..2 * MAX_DECLARED_PREALLOCATION + 17)
             .map(|i| (i % 251) as u8)
             .collect();
 
         for value in [b"abc".to_vec(), long] {
             let mut src = image(value.len() as u32, &value).into_sql_read_bytes();
             let decoded = decode(&mut src).await.expect("decode must succeed");
+            match &decoded {
+                ColumnData::Binary(Some(Cow::Owned(bytes))) => {
+                    assert_eq!(
+                        bytes.capacity(),
+                        bytes.len(),
+                        "decoded value kept spare capacity"
+                    )
+                }
+                other => panic!("expected an owned binary value, got {other:?}"),
+            }
             assert_eq!(decoded, ColumnData::Binary(Some(value.into())));
             src.read_u8()
                 .await

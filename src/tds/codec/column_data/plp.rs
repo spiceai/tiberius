@@ -1,3 +1,4 @@
+use super::reserve_toward_declared;
 use crate::sql_read_bytes::SqlReadBytes;
 
 // Decode a partially length-prefixed type.
@@ -28,13 +29,17 @@ where
         _ => {
             let len = src.read_u64_le().await?;
 
-            let mut data = match len {
+            // A server can declare a total it never sends, so nothing is reserved up front.
+            let declared = match len {
                 // NULL
                 0xffffffffffffffff => return Ok(None),
-                // Known or unknown size. A server can declare a total it never sends, so the
-                // buffer grows with the chunks that arrive instead.
-                _ => Vec::new(),
+                // Unknown size
+                0xfffffffffffffffe => None,
+                // Known size
+                _ => Some(usize::try_from(len).unwrap_or(usize::MAX)),
             };
+
+            let mut data = Vec::new();
 
             let mut chunk_data_left = 0;
 
@@ -53,6 +58,9 @@ where
                     let byte = src.read_u8().await?;
                     chunk_data_left -= 1;
 
+                    if let Some(declared) = declared {
+                        reserve_toward_declared(&mut data, declared);
+                    }
                     data.push(byte);
                 }
             }
@@ -119,6 +127,21 @@ mod tests {
                 }
             }
         }
+
+        // A total declared far above the bytes that arrive keeps at most twice what arrived.
+        let arrived = vec![0x5a; 100_000];
+        let mut src = plp(10 << 20, &[&arrived]).into_sql_read_bytes();
+        let data = decode(&mut src, 0xffff)
+            .await
+            .expect("decode must succeed")
+            .expect("value must not be NULL");
+        assert_eq!(data, arrived);
+        assert!(
+            data.capacity() <= 2 * data.len(),
+            "kept {} bytes for {} bytes of data",
+            data.capacity(),
+            data.len()
+        );
 
         // A chunk that declares more bytes than arrive.
         let mut buf = BytesMut::new();
