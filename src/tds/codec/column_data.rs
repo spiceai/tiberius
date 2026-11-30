@@ -36,6 +36,23 @@ use uuid::Uuid;
 
 const MAX_NVARCHAR_SIZE: usize = 1 << 30;
 
+/// The most bytes reserved for a value from the length the server declares before
+/// its data arrives. Longer values still decode in full: the buffer grows as data is read.
+const MAX_DECLARED_PREALLOCATION: usize = 1 << 20;
+
+/// Makes room for the next element of a value declared to be `declared` elements long. The
+/// buffer grows toward the declared length but to at most twice the elements already read (at
+/// least 8), so a value ends at exactly its length and one declared longer than it is keeps at
+/// most twice its size.
+fn reserve_toward_declared<T>(buf: &mut Vec<T>, declared: usize) {
+    if buf.len() == buf.capacity() {
+        let remaining = declared.saturating_sub(buf.len());
+        if remaining > 0 {
+            buf.reserve_exact(remaining.min(buf.len().max(8)));
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 /// A container of a value that can be represented as a TDS value.
 pub enum ColumnData<'a> {
@@ -1212,6 +1229,40 @@ mod tests {
             ColumnData::Binary(Some(b"".as_slice().into())),
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_varbinary_max_decodes_in_full() {
+        let value: Vec<u8> = (0..10 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut buf = BytesMut::new();
+        buf.put_u64_le(value.len() as u64);
+        for chunk in value.chunks(3 * 1024 * 1024 + 7) {
+            buf.put_u32_le(chunk.len() as u32);
+            buf.put_slice(chunk);
+        }
+        buf.put_u32_le(0);
+
+        let ti = TypeInfo::VarLenSized(VarLenContext::new(VarLenType::BigVarBin, 0xffff, None));
+        let reader = &mut buf.into_sql_read_bytes();
+        let decoded = ColumnData::decode(reader, &ti)
+            .await
+            .expect("decode must succeed");
+
+        match &decoded {
+            ColumnData::Binary(Some(Cow::Owned(bytes))) => {
+                assert_eq!(
+                    bytes.capacity(),
+                    bytes.len(),
+                    "decoded value kept spare capacity"
+                )
+            }
+            other => panic!("expected an owned binary value, got {other:?}"),
+        }
+        assert_eq!(decoded, ColumnData::Binary(Some(value.into())));
+        reader
+            .read_u8()
+            .await
+            .expect_err("decode must consume entire buffer");
     }
 
     #[tokio::test]
